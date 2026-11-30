@@ -46,6 +46,7 @@ static inline void set_register(float* out, const float* in,
 
 static inline void fetch_value(float* out, const Nv2aVshExecutionState* state,
                                const Nv2aVshInput* input) {
+  static const float zero_input[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
   const float* in;
 
   switch (input->type) {
@@ -55,13 +56,17 @@ static inline void fetch_value(float* out, const Nv2aVshExecutionState* state,
     case NV2ART_TEMPORARY:
       if (input->index == 12) {
         in = state->output_regs;
-      } else {
+      } else if (input->index < 12) {
         in = &state->temp_regs[input->index * 4];
+      } else {
+        // Guest transform programs are untrusted input. The hardware drops
+        // out-of-range register reads; never index past the scratch file.
+        in = zero_input;
       }
       break;
 
     case NV2ART_INPUT:
-      in = &state->input_regs[input->index * 4];
+      in = (input->index < 16) ? &state->input_regs[input->index * 4] : zero_input;
       break;
 
     case NV2ART_CONTEXT: {
@@ -127,16 +132,28 @@ static inline void apply_operation(Nv2aVshExecutionState* state,
 
       case NV2ART_OUTPUT:
         assert(out->index < 13 && "Invalid result register target.");
+        if (out->index >= 13) {
+          // Untrusted program index: drop the write instead of overflowing the
+          // caller-provided scratch register file (asserts are compiled out in
+          // release builds).
+          continue;
+        }
         outreg = &state->output_regs[out->index * 4];
         break;
 
       case NV2ART_TEMPORARY:
         assert(out->index < 12 && "Invalid temp register target.");
+        if (out->index >= 12) {
+          continue;
+        }
         outreg = &state->temp_regs[out->index * 4];
         break;
 
       case NV2ART_CONTEXT:
         assert(out->index < 192 && "Invalid context register target.");
+        if (out->index >= 192) {
+          continue;
+        }
         outreg = &state->context_regs[out->index * 4];
         break;
 
