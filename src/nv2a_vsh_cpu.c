@@ -234,6 +234,106 @@ void nv2a_vsh_cpu_rsq(float* out, const float* inputs) {
   broadcast(out, result);
 }
 
+// The ILU's z results for EXP (2^p), LOG (log2 of the mantissa) and LIT (the
+// power) use 33-entry tables, interpolated linearly. The tables are the
+// hardware values measured by nxdk_pgraph_tests' vertex_shader_ilu_precision
+// tests (EXPP_Z and LOGP_Z; golden results in nxdk_pgraph_tests_golden_results).
+
+// 2^(j / 32)'s 23-bit mantissa fraction, j = 0..32.
+static const uint32_t kExp2FracTable[33] = {
+    0x000000, 0x02CE00, 0x05AA00, 0x089800, 0x0B9600, 0x0EA400, 0x11C400,
+    0x14F600, 0x183800, 0x1B8E00, 0x1EF600, 0x227000, 0x25FE00, 0x29A200,
+    0x2D5800, 0x312400, 0x350600, 0x38FC00, 0x3D0800, 0x412C00, 0x456800,
+    0x49BA00, 0x4E2400, 0x52A800, 0x574600, 0x5BFC00, 0x60CE00, 0x65B800,
+    0x6AC200, 0x6FE400, 0x752600, 0x7A8800, 0x7FFE00,
+};
+
+// log2(1 + j / 32) * 2^18, j = 0..32.
+static const uint32_t kLog2MantissaTable[33] = {
+    0x00000, 0x02DB6, 0x059BD, 0x08493, 0x0AE2D, 0x0D6A6, 0x0FE20, 0x12468,
+    0x149CE, 0x16E47, 0x191DF, 0x1B4A1, 0x1D696, 0x1F7C9, 0x2183F, 0x23804,
+    0x2571E, 0x27592, 0x2936B, 0x2B0AB, 0x2CD5A, 0x2E97C, 0x3051A, 0x32035,
+    0x33AD3, 0x354F7, 0x36EA9, 0x387E9, 0x3A0BD, 0x3B928, 0x3D12B, 0x3E8D5,
+    0x3FFFF,
+};
+
+// The 23-bit mantissa fraction of 2^f for f in [0, 1): f truncated to 13 bits,
+// then the table interpolated between its entries.
+static uint32_t exp2_fraction_bits(float f) {
+  uint32_t F = (uint32_t)(f * 8192.0f);
+  if (F > 8191) {
+    F = 8191;
+  }
+  uint32_t j = F >> 8;
+  uint32_t r = F & 255;
+  uint32_t a = kExp2FracTable[j];
+  uint32_t b = kExp2FracTable[j + 1];
+  return a + (((b - a) * r) >> 8);
+}
+
+// 2^p for finite p: 2^floor(p) times the table's 2^frac. Results below 2^-126
+// are zero; results with an exponent of 128 or more are +inf.
+static float exp2_table_z(float p) {
+  float fl = floorf(p);
+  if (fl < -126.0f) {
+    return 0.0f;
+  }
+  if (fl > 127.0f) {
+    return from_bits(EXPONENT_MASK);
+  }
+  uint32_t exponent = (uint32_t)((int32_t)fl + 127);
+  return from_bits((exponent << 23) | exp2_fraction_bits(p - fl));
+}
+
+// log2 of a positive normal float (bits), from the table. The exponent plus
+// the table's log2 of the mantissa is computed exactly in units of 2^-26 and
+// truncated toward zero to a float.
+static float log2_table_z(uint32_t bits) {
+  int32_t e = (int32_t)(bits >> 23) - 127;
+  uint32_t F = (bits & 0x7FFFFF) >> 10;
+  uint32_t j = F >> 8;
+  uint32_t r = F & 255;
+  uint32_t la = kLog2MantissaTable[j];
+  uint32_t lb = kLog2MantissaTable[j + 1];
+  uint32_t n = la * 256 + (lb - la) * r;  // log2(mantissa) * 2^26
+  int64_t sum = ((int64_t)e << 26) + n;
+  uint64_t magnitude = sum < 0 ? (uint64_t)-sum : (uint64_t)sum;
+  if (magnitude == 0) {
+    return 0.0f;
+  }
+  int m = 0;
+  while ((magnitude >> (m + 1)) != 0) {
+    ++m;
+  }
+  uint64_t top = m >= 23 ? magnitude >> (m - 23) : magnitude << (23 - m);
+  uint32_t sign = sum < 0 ? SIGN_MASK : 0;
+  return from_bits(sign | ((uint32_t)(m - 26 + 127) << 23) |
+                   ((uint32_t)top & 0x7FFFFF));
+}
+
+// LIT's z: n_dot_h^power, where n_dot_h is non-negative (or NaN) and power
+// is not NaN.
+static float lit_power_z(float n_dot_h, float power) {
+  // The power is clamped to [-128, 128 - 2^-17] (0x42FFFFFF).
+  const float kPowerMax = from_bits(0x42FFFFFF);
+  if (power == 0.0f) {
+    return 1.0f;
+  }
+  if (isnan(n_dot_h)) {
+    return from_bits(kCanonicalNaN);
+  }
+  if (n_dot_h == 0.0f) {
+    return power < 0.0f ? INFINITY : 0.0f;
+  }
+  if (isinf(n_dot_h)) {
+    return power < 0.0f ? 0.0f : INFINITY;
+  }
+  power = power < -128.0f ? -128.0f : (power > kPowerMax ? kPowerMax : power);
+  float p = log2_table_z(to_bits(n_dot_h));
+  p = p * power;
+  return p >= 128.0f ? INFINITY : exp2_table_z(p);
+}
+
 void nv2a_vsh_cpu_exp(float* out, const float* inputs) {
   float in = COMP(inputs, 0, _X);
   out[3] = 1.0f;
@@ -267,7 +367,7 @@ void nv2a_vsh_cpu_exp(float* out, const float* inputs) {
   float tmp = floorf(in);
   out[0] = flush_denormal(powf(2.0f, tmp));
   out[1] = in - tmp;
-  out[2] = flush_denormal(powf(2.0f, in));
+  out[2] = exp2_table_z(in);
 }
 
 void nv2a_vsh_cpu_log(float* out, const float* inputs) {
@@ -294,13 +394,11 @@ void nv2a_vsh_cpu_log(float* out, const float* inputs) {
 
     out[0] = (float)exponent;
     out[1] = from_bits(mantissa);
-    out[2] = log2f(tmp);
+    out[2] = log2_table_z(tmp_int);
   }
 }
 
 void nv2a_vsh_cpu_lit(float* out, const float* inputs) {
-  static const float kMax = 128.0f;
-
   out[0] = 1.0f;
   out[1] = 0.0f;
   out[2] = 0.0f;
@@ -327,8 +425,5 @@ void nv2a_vsh_cpu_lit(float* out, const float* inputs) {
     out[2] = from_bits(kCanonicalNaN);
     return;
   }
-  power = power < -kMax ? -kMax : (power > kMax ? kMax : power);
-
-  float result = powf(n_dot_h, power);
-  out[2] = isnan(result) ? from_bits(kCanonicalNaN) : flush_denormal(result);
+  out[2] = lit_power_z(n_dot_h, power);
 }

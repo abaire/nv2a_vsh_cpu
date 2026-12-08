@@ -433,11 +433,11 @@ bool is_checked(const Expectation& e) {
   return false;
 }
 
-// Records whose results come from the hardware's reduced-precision
-// transcendental approximations (RSQ, LOGP.z and the LIT overflow edge) and are
-// not covered by kApproximateOutputs. The emulator does not match hardware for
-// these, and there is too little data to model the approximations, so they are
-// disabled until they can be verified against more hardware results.
+// Records whose results come from the hardware's reduced-precision RSQ
+// approximation and are not covered by kApproximateOutputs. The emulator does
+// not match hardware for these, and there is too little data to model the
+// approximation, so they are disabled until they can be verified against more
+// hardware results.
 struct DisabledRecord {
   const char* op;
   const char* case_name;
@@ -445,13 +445,6 @@ struct DisabledRecord {
 };
 
 const DisabledRecord kUnverifiedApproximations[] = {
-    {"LOGP", "1.5", 2},
-    {"LOGP", "FLT_MAX", 2},
-    // Hardware gives 0x7F7FF88A for 2^128 but +inf for 4^64 and 0.5^-128, so
-    // whether a result at the overflow edge is finite depends on the
-    // approximation error.
-    {"LIT", "N.L 1, N.H 2, power +inf", 2},
-    {"LIT", "N.L 1, N.H 2, power 128", 2},
     {"const rsq(d2)", "(1, 2, 3, 1)", 0},
     {"const d2 * rsq(d2)", "(1, 2, 3, 1)", 0},
     {"attr rsq(d2)", "(1, 2, 3, 1)", 0},
@@ -479,11 +472,9 @@ struct ApproximateOutput {
 };
 
 const ApproximateOutput kApproximateOutputs[] = {
-    // The largest measured error is 2.5e-3, at N.H = sqrt(2) with powers near
-    // +-128.
-    // The largest measured error is 1.14e-4, for fractions just below 1.
-    {"EXPP", 2, 1.0 / 4096.0},
-    {"LIT", 2, 1.0 / 256.0},
+    // The largest measured error is 8.5e-5, at N.H = sqrt(2) with powers
+    // -127.9961 and 127.9998.
+    {"LIT", 2, 1.0 / 8192.0},
 };
 
 bool is_finite_normal(uint32_t bits) {
