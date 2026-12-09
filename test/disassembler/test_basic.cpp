@@ -824,4 +824,35 @@ BOOST_AUTO_TEST_CASE(program_ignores_steps_after_final) {
   nv2a_vsh_program_destroy(&program);
 }
 
+BOOST_AUTO_TEST_CASE(program_slots_after_final_are_inert) {
+  // One NOP slot with the FINAL marker at bit 0 of the last token word, plus
+  // seven slots the parser never decodes. They must be deterministic NOPs so a
+  // later launch at a higher program start cannot execute heap garbage.
+  uint32_t program_data[8][4];
+  memset(program_data, 0, sizeof(program_data));
+  program_data[0][3] = 1;
+
+  Nv2aVshProgram program;
+  auto result = nv2a_vsh_parse_program(&program, &program_data[0][0], 8);
+
+  BOOST_TEST(result == NV2AVPR_SUCCESS);
+  BOOST_TEST(program.steps != nullptr);
+  BOOST_TEST(program.steps[0].is_final);
+  for (uint32_t i = 0; i < 8; ++i) {
+    BOOST_TEST_INFO_SCOPE("slot " << i);
+    BOOST_TEST(program.steps[i].mac.opcode == NV2AOP_NOP);
+    BOOST_TEST(program.steps[i].ilu.opcode == NV2AOP_NOP);
+    BOOST_TEST(program.steps[i].mac.outputs[0].type == NV2ART_NONE);
+    BOOST_TEST(program.steps[i].mac.outputs[1].type == NV2ART_NONE);
+    BOOST_TEST(program.steps[i].ilu.outputs[0].type == NV2ART_NONE);
+    BOOST_TEST(program.steps[i].ilu.outputs[1].type == NV2ART_NONE);
+  }
+  for (uint32_t i = 1; i < 8; ++i) {
+    BOOST_TEST_INFO_SCOPE("slot " << i);
+    BOOST_TEST(!program.steps[i].is_final);
+  }
+
+  nv2a_vsh_program_destroy(&program);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

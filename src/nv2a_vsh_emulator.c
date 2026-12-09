@@ -46,6 +46,7 @@ static inline void set_register(float* out, const float* in,
 
 static inline void fetch_value(float* out, const Nv2aVshExecutionState* state,
                                const Nv2aVshInput* input) {
+  static const float zero_input[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
   const float* in;
 
   switch (input->type) {
@@ -55,13 +56,17 @@ static inline void fetch_value(float* out, const Nv2aVshExecutionState* state,
     case NV2ART_TEMPORARY:
       if (input->index == 12) {
         in = state->output_regs;
-      } else {
+      } else if (input->index < 12) {
         in = &state->temp_regs[input->index * 4];
+      } else {
+        // Guest transform programs are untrusted input. The hardware drops
+        // out-of-range register reads; never index past the scratch file.
+        in = zero_input;
       }
       break;
 
     case NV2ART_INPUT:
-      in = &state->input_regs[input->index * 4];
+      in = (input->index < 16) ? &state->input_regs[input->index * 4] : zero_input;
       break;
 
     case NV2ART_CONTEXT: {
@@ -105,38 +110,69 @@ static inline void apply_fog_writemask(float* outreg, const float* result,
   }
 }
 
-static inline void apply_operation(Nv2aVshExecutionState* state,
+// Applies a single operation. Returns false when the operation (or one of its
+// output writes) was dropped because it encoded a reserved opcode or targeted a
+// register outside the executor's register file, so callers can detect that the
+// guest program was rejected instead of assuming the step took effect.
+static inline bool apply_operation(Nv2aVshExecutionState* state,
                                    const Nv2aVshOperation* op,
                                    const float* inputs) {
   if (op->opcode == NV2AOP_NOP) {
-    return;
+    return true;
+  }
+
+  // Guest transform programs are untrusted input. The hardware decoder drops
+  // reserved opcode encodings; never index the dispatch table out of range
+  // (a corrupted/stale step used to call an arbitrary pointer here).
+  if ((uint32_t)op->opcode >=
+      sizeof(kDispatchTable) / sizeof(kDispatchTable[0])) {
+    return false;
   }
 
   float result[4];
   kDispatchTable[op->opcode](result, inputs);
 
+  bool applied = true;
   const Nv2aVshOutput* out = op->outputs;
   for (uint32_t i = 0; i < 2; ++i, ++out) {
     float* outreg;
     switch (out->type) {
       case NV2ART_INPUT:
         assert(!"Attempt to write to input register.");
+        applied = false;
+        continue;
 
       case NV2ART_NONE:
         continue;
 
       case NV2ART_OUTPUT:
         assert(out->index < 13 && "Invalid result register target.");
+        if (out->index >= 13) {
+          // Untrusted program index: drop the write instead of overflowing the
+          // caller-provided scratch register file (asserts are compiled out in
+          // release builds).
+          applied = false;
+          continue;
+        }
         outreg = &state->output_regs[out->index * 4];
         break;
 
       case NV2ART_TEMPORARY:
         assert(out->index < 12 && "Invalid temp register target.");
+        if (out->index >= 12) {
+          applied = false;
+          continue;
+        }
         outreg = &state->temp_regs[out->index * 4];
         break;
 
       case NV2ART_CONTEXT:
-        assert(out->index < 192 && "Invalid context register target.");
+        assert(out->index < (uint32_t)kNumContextRegisters &&
+               "Invalid context register target.");
+        if (out->index >= (uint32_t)kNumContextRegisters) {
+          applied = false;
+          continue;
+        }
         outreg = &state->context_regs[out->index * 4];
         break;
 
@@ -146,7 +182,7 @@ static inline void apply_operation(Nv2aVshExecutionState* state,
 
       default:
         assert(!"Invalid output type");
-        return;
+        return false;
     }
 
     if (out->writemask & NV2AWM_X) {
@@ -166,6 +202,8 @@ static inline void apply_operation(Nv2aVshExecutionState* state,
       apply_fog_writemask(outreg, result, out->writemask);
     }
   }
+
+  return applied;
 }
 
 static inline void prepare_inputs(float* mac_inputs, float* ilu_input,
@@ -186,43 +224,62 @@ static inline void prepare_inputs(float* mac_inputs, float* ilu_input,
   }
 }
 
-static inline void apply(Nv2aVshExecutionState* state,
+static inline bool apply(Nv2aVshExecutionState* state,
                          const Nv2aVshStep* step) {
   float mac_inputs[3 * 4];
   float ilu_input[4];
   prepare_inputs(mac_inputs, ilu_input, state, step);
 
+  bool applied = true;
   if (step->mac.opcode) {
-    apply_operation(state, &step->mac, mac_inputs);
+    if (!apply_operation(state, &step->mac, mac_inputs)) {
+      applied = false;
+    }
   }
   if (step->ilu.opcode) {
-    apply_operation(state, &step->ilu, ilu_input);
+    if (!apply_operation(state, &step->ilu, ilu_input)) {
+      applied = false;
+    }
+  }
+  return applied;
+}
+
+// Marks the context registers written by one operation. Guest programs can
+// encode indices outside the 192-entry context file; a rejected write must not
+// be able to touch memory beyond the caller-provided dirty array, so the same
+// bound the executor applies to the write is applied here independently.
+static inline void mark_context_writes(const Nv2aVshOperation* op,
+                                       bool* context_dirty) {
+  for (uint32_t i = 0; i < 2; ++i) {
+    const Nv2aVshOutput* out = &op->outputs[i];
+    if (out->type == NV2ART_CONTEXT &&
+        out->index < (uint32_t)kNumContextRegisters) {
+      context_dirty[out->index] = true;
+    }
   }
 }
 
-static inline void apply_track_context_writes(Nv2aVshExecutionState* state,
+static inline bool apply_track_context_writes(Nv2aVshExecutionState* state,
                                               const Nv2aVshStep* step,
                                               bool* context_dirty) {
   float mac_inputs[3 * 4];
   float ilu_input[4];
   prepare_inputs(mac_inputs, ilu_input, state, step);
 
+  bool applied = true;
   if (step->mac.opcode) {
-    apply_operation(state, &step->mac, mac_inputs);
-    if (step->mac.outputs[0].type == NV2ART_CONTEXT) {
-      context_dirty[step->mac.outputs[0].index] = true;
-    } else if (step->mac.outputs[1].type == NV2ART_CONTEXT) {
-      context_dirty[step->mac.outputs[1].index] = true;
+    if (!apply_operation(state, &step->mac, mac_inputs)) {
+      applied = false;
     }
+    mark_context_writes(&step->mac, context_dirty);
   }
   if (step->ilu.opcode) {
-    apply_operation(state, &step->ilu, ilu_input);
-    if (step->ilu.outputs[0].type == NV2ART_CONTEXT) {
-      context_dirty[step->ilu.outputs[0].index] = true;
-    } else if (step->ilu.outputs[1].type == NV2ART_CONTEXT) {
-      context_dirty[step->ilu.outputs[1].index] = true;
+    if (!apply_operation(state, &step->ilu, ilu_input)) {
+      applied = false;
     }
+    mark_context_writes(&step->ilu, context_dirty);
   }
+  return applied;
 }
 
 void nv2a_vsh_emu_execute(Nv2aVshExecutionState* state,
@@ -257,6 +314,6 @@ void nv2a_vsh_emu_execute_track_context_writes(Nv2aVshExecutionState* state,
   }
 }
 
-void nv2a_vsh_emu_apply(Nv2aVshExecutionState* state, const Nv2aVshStep* step) {
-  apply(state, step);
+bool nv2a_vsh_emu_apply(Nv2aVshExecutionState* state, const Nv2aVshStep* step) {
+  return apply(state, step);
 }

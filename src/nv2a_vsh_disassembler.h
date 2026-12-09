@@ -148,9 +148,9 @@ Nv2aVshParseResult nv2a_vsh_parse_step(Nv2aVshStep* out, const uint32_t* token);
 // program_slots - Number of slots in `program` (each slot is 4 integers).
 //
 // Parsing stops at the first step marked as final; any subsequent slots are
-// ignored and the corresponding entries in `out->steps` are left
-// uninitialized. Returns NV2AVPR_NO_FINAL_MARKER if none of the steps in
-// `program` is marked as final.
+// initialized to inert (NOP) steps so that a launch offset past the written
+// program never executes uninitialized host memory. Returns
+// NV2AVPR_NO_FINAL_MARKER if none of the steps in `program` is marked as final.
 //
 // Note: On success, the caller is responsible for calling
 //       `nv2a_vsh_program_destroy` to clean up the allocated program.

@@ -1,6 +1,7 @@
 #include "nv2a_vsh_disassembler.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define NV2A_MAX_TRANSFORM_PROGRAM_LENGTH 136
 
@@ -440,6 +441,15 @@ Nv2aVshParseResult nv2a_vsh_parse_program(Nv2aVshProgram* out,
   }
 
   out->steps = (Nv2aVshStep*)malloc(sizeof(Nv2aVshStep) * program_slots);
+  if (!out->steps) {
+    return NV2AVPR_BAD_OUTPUT;
+  }
+  // The program may end (is_final) before the last slot; execution can start
+  // at a later offset (NV097_SET_TRANSFORM_PROGRAM_START), so every slot must
+  // be deterministic. Real program RAM reads as NOP after the written program;
+  // do not leave heap garbage here (StateShader ran uninitialised steps and
+  // dispatched an out-of-range opcode).
+  memset(out->steps, 0, sizeof(Nv2aVshStep) * program_slots);
 
   Nv2aVshStep* step = out->steps;
   const uint32_t* opcodes = program;
