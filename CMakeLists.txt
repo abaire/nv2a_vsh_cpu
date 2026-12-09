@@ -137,6 +137,35 @@ target_link_libraries(
 add_test(NAME emulator_tests COMMAND emulator_tests)
 add_dependencies(emulator_tests nv2a_vsh_emulator)
 
+# The register-bank boundary tests exercise the runtime guards that replace the
+# debug-only asserts in release builds. Compile the emulator sources into this
+# target with NDEBUG so the write cases reach the guards instead of aborting.
+add_executable(
+        emulator_bounds_tests
+        test/emulator_bounds/test_main.cpp
+        test/emulator_bounds/test_basic.cpp
+        src/nv2a_vsh_emulator.c
+        src/nv2a_vsh_emulator_execution_state.c
+)
+target_compile_definitions(
+        emulator_bounds_tests
+        PRIVATE
+        NDEBUG
+)
+target_include_directories(
+        emulator_bounds_tests
+        PRIVATE src
+        PRIVATE test
+)
+target_link_libraries(
+        emulator_bounds_tests
+        LINK_PRIVATE
+        nv2a_vsh_cpu
+        ${Boost_LIBRARIES}
+)
+add_test(NAME emulator_bounds_tests COMMAND emulator_bounds_tests)
+add_dependencies(emulator_bounds_tests nv2a_vsh_cpu)
+
 add_executable(
         exceptional_value_tests
         test/exceptional_values/test_main.cpp
